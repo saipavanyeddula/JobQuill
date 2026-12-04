@@ -3,9 +3,8 @@ from datetime import datetime, timezone
 
 import pytest
 
-from jobquill.core import mail
-from jobquill.core import profile as pf
-from jobquill.core.data import db
+from jobgambit.core import mail
+from jobgambit.core.data import db
 
 TRIAGE = mail.triage  # the real one (the home fixture swaps it out: no test calls an AI unless it fakes the AI itself)
 
@@ -18,6 +17,39 @@ def test_classify_replies():
     # a maybe is not news: "if you are selected we will invite you to an interview"
     assert mail.classify("Thank you for applying. If you are shortlisted, we will invite you to an interview.") == "acknowledgement"
     assert mail.classify("Please complete the online assessment by Friday.") == "assessment"
+    # a rejection that only says it won't invite was filed as a receipt
+    assert mail.classify("Thank you for your application. Unfortunately, we have to inform you that we won't be able to "
+                         "invite you to the next phase of our selection process.") == "rejected"
+    # its German twin names the interview it won't hold: never an invite, a person reads it
+    assert mail.classify("Leider können wir Sie nicht zu einem Vorstellungsgespräch einladen.") in ("rejected", "unclear")
+    # German rejections a month of real mail filed as receipts
+    for said in ("Vielen Dank für Ihre Bewerbung. Leider können wir im Moment nicht mit Ihnen im Bewerbungsprozess fortfahren.",
+                 "Danke für deine Bewerbung. Leider können wir zum jetzigen Zeitpunkt nicht mit deiner Bewerbung fortfahren.",
+                 "Wir müssen dir leider mitteilen, dass wir dir zu diesem Zeitpunkt keine Stelle in unserem Unternehmen anbieten können.",
+                 "Leider muss ich Dich informieren, dass wir Dich nicht in den nächsten Schritt des Bewerbungsprozesses einladen können.",
+                 "Vielen Dank für deine Bewerbung. Inzwischen haben wir die Stelle leider besetzt.",
+                 "Leider haben wir uns im Bewerbungsprozess für eine:n andere:n Kandidat:in entschieden.",  # gender colon
+                 "We finished the review of your documents and deeply regret to having to inform you that we have no "
+                 "adequate vacancy which fits your qualifications at the moment."):
+        assert mail.classify(said) == "rejected", said
+    assert mail.classify("Leider konnten wir den Sichtungsprozess noch nicht abschließen und bitten um etwas Geduld.") is None
+
+
+def test_a_legal_footer_is_no_rejection():
+    receipt = ("Eingangsbestätigung | Ihre Bewerbung als Werkstudent. Guten Tag, vielen Dank für Ihre Bewerbung. Wir haben "
+               "Ihre Unterlagen erhalten und nehmen uns Zeit, diese sorgfältig zu prüfen. Die Nachricht ist vertraulich und "
+               "durch den Empfaenger bestimmt, soweit diese Nachricht im Einzelfall nicht einen anderweitigen Umgang erlaubt.")
+    assert mail.classify(receipt) == "acknowledgement"  # 7 Nov: filed as a rejection
+    assert mail.classify("Leider haben wir uns anderweitig entschieden.") == "rejected"
+    assert mail.classify("Die Stelle wurde bereits anderweitig besetzt.") == "rejected"
+    assert mail.classify("Wir haben uns nach reiflicher Überlegung anderweitig orientiert.") == "rejected"
+
+
+def test_a_receipt_for_an_application_kept_as_not_sent_means_it_went_out():
+    assert mail.step({"status": "withdrawn"}, "acknowledgement") == "applied"  # 7 Nov: join.com sends at step 1
+    assert mail.step({"status": "pending"}, "acknowledgement") == "applied"
+    assert mail.step({"status": "applied"}, "acknowledgement") is None
+    assert mail.step({"status": "interview"}, "acknowledgement") is None
 
 
 def test_classify_next_steps_that_were_missed():
@@ -89,11 +121,11 @@ def test_link_by_sender_name_number_and_role():
              {"id": 10, "company": "Vektor Engineering GmbH", "role": "Machine Learning Engineer Automatisiertes Fahren (m/w/d)",
               "status": "applied", "data": "{}"}]
     assert mail.link(mail_("OVX Human Resources <mail@globalhr.ovx.example>", "Ihre Bewerbung"), rows)[0]["id"] == 8
-    sgp = rows + [{"id": 12, "company": "TKP Schneider Lindner & Partner", "role": "Werkstudent Generative KI", "status": "applied", "data": "{}"},
+    sgp = rows + [{"id": 12, "company": "RKW Weber Lindner & Partner", "role": "Werkstudent Generative KI", "status": "applied", "data": "{}"},
                   {"id": 13, "company": "Lindner GmbH & Co. KG", "role": "Werkstudent Anlagenbau", "status": "applied", "data": "{}"},
                   {"id": 14, "company": "Drive Ai GmbH", "role": "AI/ML Engineer Autonomous Systems", "status": "applied", "data": "{}"}]
-    assert mail.link(mail_("Ihre Bewerbung <noreply@karriere.tkp.example>", "Ihre Bewerbung bei TKP: Werkstudent Generative KI",
-                           "TKP Schneider Lindner & Partner"), sgp)[0]["id"] == 12
+    assert mail.link(mail_("Ihre Bewerbung <noreply@karriere.rkw.example>", "Ihre Bewerbung bei RKW: Werkstudent Generative KI",
+                           "RKW Weber Lindner & Partner"), sgp)[0]["id"] == 12
     assert mail.link(mail_("Stepstone <info@email.stepstone.example>", "Alex, your application for AI/ML Engineer (m/f/d) "
                            "Autonomous Systems has been sent"), sgp)[0]["id"] == 14
     benz = [{"id": 15, "company": "Autowerk AG", "role": "Werkstudent ADAS EE-Inbetriebnahme Fahrwerk", "status": "applied", "data": "{}"},
@@ -112,7 +144,7 @@ def test_link_by_sender_name_number_and_role():
     assert mail.link(mail_("Stepstone <info@email.stepstone.example>", "Alex, your application for Machine Learning Engineer "
                            "Automatisiertes Fahren has been sent"), rows)[0]["id"] == 10
     # learned: the conversation and the job number bring the next mails to the same application
-    from jobquill.core.data import db
+    from jobgambit.core.data import db
     with db() as con:
         con.executemany("insert into applications(id, company, role, status, data) values (?,?,?,?,?)",
                         [(r["id"], r["company"], r["role"], r["status"], r["data"]) for r in rows])
@@ -148,7 +180,7 @@ def test_no_reply_is_dropped(home, monkeypatch):
     """The safety rule: every mail about an application is linked or lands in Needs you; next steps push at once, and a
     linked interview invite needs you too (reply, book a slot), not only a new status."""
     sent = []
-    monkeypatch.setattr("jobquill.core.alerts.push", lambda event, title, body, **k: sent.append((event, title)) or True)
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda event, title, body, **k: sent.append((event, title)) or True)
     with db() as con:
         for r in rows_():
             con.execute("insert into applications(id, company, role, status, data) values (?,?,?,?,?)",
@@ -170,7 +202,7 @@ def test_no_reply_is_dropped(home, monkeypatch):
     with db() as con:
         status = dict(con.execute("select id, status from applications").fetchall())
         items = {i["subject"]: i for i in con.execute("select * from mail_items")}
-    assert status[1] == "interview" and ("interview", "JobQuill: Interview · Nordwest Brandschutz Service Kramer GbR") in sent
+    assert status[1] == "interview" and ("interview", "JobGambit: Interview · Nordwest Brandschutz Service Kramer GbR") in sent
     assert items["Ihre Bewerbung als Werkstudent KI"]["done"] == 0 and items["Ihre Bewerbung als Werkstudent KI"]["app_id"] == 1
     assert items["Your application"]["app_id"] is None and items["Your application"]["done"] == 0  # kept for the person
     assert items["Bitte schließen Sie Ihre Bewerbung ab"]["signal"] == "action" and any(e == "action" for e, _ in sent)
@@ -181,7 +213,7 @@ def test_no_reply_is_dropped(home, monkeypatch):
 
 def test_receipts_are_filed_by_themselves_and_logged(home, monkeypatch):
     """A receipt never asks anything: linked or not, it is filed (auto=1) with a line saying what was done."""
-    monkeypatch.setattr("jobquill.core.alerts.push", lambda *a, **k: True)
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda *a, **k: True)
     with db() as con:
         for r in rows_():
             con.execute("insert into applications(id, company, role, status, data) values (?,?,?,?,?)",
@@ -232,10 +264,12 @@ def test_a_receipt_goes_to_the_application_sent_just_before_it(home):
     assert mail.link(m, rows, "rejected")[0] is None  # a rejection is never matched by date: the person says
 
 
+
+
 def test_ai_reads_what_the_rules_cant(home, monkeypatch):
     """A linked human reply with no known phrase: the AI sorts it (summary, signal, time). Without AI it still lands in
     Needs you as "Read this" (a person wrote it), and a no-reply notice without a signal is filed."""
-    monkeypatch.setattr("jobquill.core.alerts.push", lambda *a, **k: True)
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda *a, **k: True)
     with db() as con:
         con.execute("insert into applications(id, company, role, status, data) values (1, 'Acme Robotics', 'Data Engineer', 'applied', '{}')")
     human = {**mail_("Jane Doe <jane@acme-robotics.example>", "Your application at Acme Robotics",
@@ -263,6 +297,81 @@ def test_ai_reads_what_the_rules_cant(home, monkeypatch):
         assert con.execute("select signal, done from mail_items where msg_id='<h@x>'").fetchone()[:] == ("unclear", 0)
 
 
+def test_a_status_set_during_the_mail_check_survives_a_receipt(home):
+    """The mail check reads every application, then reads mails for minutes (the AI): what the person set meanwhile
+    stays when a reply is recorded from that old copy, and the step a mail means is taken from the status as it is now."""
+    with db() as con:
+        con.execute("insert into applications(id, company, role, status, data) values (1, 'Acme', 'Engineer', 'applied', '{}')")
+        old = dict(con.execute("select * from applications where id=1").fetchone())
+        con.execute("update applications set status='offer', data=? where id=1", (json.dumps({"interview_at": "2026-12-01T10:00"}),))
+    with db() as con:
+        mail.record(con, dict(old), mail_("jobs@acme.example", "Your application", thread="t1"), "acknowledgement",
+                    mail.step(old, "acknowledgement"))
+        mail.record(con, dict(old), mail_("jobs@acme.example", "Interview invitation", thread="t1"), "interview",
+                    mail.step(old, "interview"))  # from the old copy: applied -> interview; it is an offer by now
+    with db() as con:
+        r = con.execute("select status, data from applications where id=1").fetchone()
+    data = json.loads(r["data"])
+    assert r["status"] == "offer" and data["interview_at"] == "2026-12-01T10:00" and data["thread"] == "t1"
+    assert [x["subject"] for x in data["replies"]] == ["Your application", "Interview invitation"]
+
+
+def test_two_interviews_due_in_one_check_each_remind_once(home, monkeypatch):
+    """Each reminder is queued with its own write (22 Nov: the loop held the database while the outbox wrote through a
+    second connection: "database is locked", the first mark rolled back and the second reminder never went out)."""
+    from datetime import timedelta
+    noon = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)  # after 22:00, "in 2 hours" is tomorrow: 4 reminders
+
+    class Noon(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return noon
+    monkeypatch.setattr(mail, "datetime", Noon)
+    soon = (noon + timedelta(hours=2)).isoformat(timespec="minutes")
+    with db() as con:
+        for i in (1, 2):
+            con.execute("insert into applications(id, company, role, status, data) values (?, ?, 'Engineer', 'interview', ?)",
+                        (i, f"Acme {i}", json.dumps({"interview_at": soon})))
+    mail.reminders()
+    mail.reminders()
+    with db() as con:
+        sent = [r[0] for r in con.execute("select key from alerts_out where event='interview'")]
+        marks = [json.loads(r[0])["reminded"] for r in con.execute("select data from applications order by id")]
+    assert len(sent) == 2 and len(set(sent)) == 2 and marks == [{"soon": soon}, {"soon": soon}]
+
+
+def test_two_mail_checks_never_run_together(home, monkeypatch):
+    """The app and the hourly task could both run the check and both rewrite mail_state.json (one's seen mails lost):
+    a second check while one runs says so and does nothing."""
+    from jobgambit.core import data
+    monkeypatch.setattr(mail, "fetch", lambda since: (_ for _ in ()).throw(AssertionError("a second check read mail")))
+    with data.locked("mail"):
+        assert mail.check_replies() == {"changed": [], "unclear": [], "to_check": [], "busy": "A check is already running."}
+        assert "already running" in mail.hourly()
+
+
+def test_an_alert_goes_out_once(home, monkeypatch):
+    """Two processes flushing the outbox at once picked the same unsent rows: one alert, sent twice. A flush waits for
+    the other's, which has sent it by then."""
+    import threading
+    from jobgambit.core import alerts, data
+    sent = []
+    monkeypatch.setattr(alerts, "urls", lambda: ["json://x"])
+    monkeypatch.setattr(alerts, "send", lambda event, title, body, **k: sent.append(title) or True)
+    with db() as con:
+        con.execute("insert into alerts_out(at, event, title, body, key) values (datetime('now', 'localtime'), 'interview', 'Hi', '', 'k')")
+    with data.locked("alerts"):  # another process is flushing
+        late = threading.Thread(target=alerts.flush)
+        late.start()
+        late.join(0.5)
+        assert sent == []  # waits for it
+        sent.append("Hi")  # the other process sends it meanwhile ...
+        with db() as con:
+            con.execute("update alerts_out set sent_at=datetime('now') where key='k'")  # ... and marks it
+    late.join(10)
+    assert sent == ["Hi"]
+
+
 def checked(monkeypatch, mails, rows=()):
     """check_replies over these mails and applications; the mail_items by msg_id."""
     with db() as con:
@@ -278,10 +387,45 @@ def checked(monkeypatch, mails, rows=()):
         return {i["msg_id"]: dict(i) for i in con.execute("select * from mail_items")}
 
 
+def test_a_hiring_team_with_a_hyphen_is_no_job_advert(home, monkeypatch):
+    """A real rejection was dropped: "Hiring-Team von …" read as a "we're hiring" advert (only "hiring team" was spared)."""
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda *a, **k: True)
+    items = checked(monkeypatch, [{**mail_("Hiring-Team von Acme Travel <notification@careers.acme.example>",
+                                           "Acme: Your application for Werkstudent Produktmanagement",
+                                           "Leider haben wir uns für andere Bewerber entschieden."), "id": "<no@x>"}],
+                    [{"id": 1, "company": "Acme", "role": "Werkstudent Produktmanagement", "status": "applied"}])
+    assert items["<no@x>"]["app_id"] == 1
+    with db() as con:
+        assert con.execute("select status from applications where id=1").fetchone()[0] == "rejected"
+
+
+def test_the_ai_unsays_an_interview_phrase_in_a_job_alert(home, monkeypatch):
+    """A Nokia job alert ("we also invite you to chat with a Nokia employee") landed in Needs you as an interview: the AI
+    read it as nothing to do, but the phrase won. Now the AI's read wins and the alert is skipped like any other."""
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda *a, **k: True)
+    monkeypatch.setattr(mail, "triage", lambda m, cands: {"signal": None, "app_id": 0, "when": "",
+                                                          "summary": "Nokia job alert; no application action required."})
+    items = checked(monkeypatch, [{**mail_("NokiaME DoNotReply <donotreply@nokia.example>", "New Nokia career opportunities at Nokia",
+                                           "New openings: Junior C++ Software Engineer. We also invite you to chat with a "
+                                           "Nokia employee to discover more about our everyday life."), "id": "<al@x>"}])
+    assert "<al@x>" not in items
+
+
+def test_a_rejection_is_never_skipped_for_a_word_in_the_job_title(home, monkeypatch):
+    """Another dropped rejection: "Dose Verification" in the title hit the skip word for "verify your email"."""
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda *a, **k: True)
+    items = checked(monkeypatch, [{**mail_("Nordinstitut <nicht-antworten@nordinstitut.example>",
+                                           "Your Application - Students: Machine Learning in Real-Time Dose Verification",
+                                           "Leider müssen wir Ihnen mitteilen, dass wir Sie nicht berücksichtigen können."), "id": "<no@x>"}],
+                    [{"id": 1, "company": "Nordinstitut", "role": "Students: Machine Learning in Real-Time Dose Verification",
+                      "status": "applied"}])
+    assert items["<no@x>"]["app_id"] == 1
+
+
 def test_a_persons_reply_is_never_filed_as_nothing_to_do(home, monkeypatch):
     """A recruiter's "thanks for your application, could you send your availability?" is no receipt, and a person's
-    mail about an application JobQuill can't place is still the person's to read (no AI here)."""
-    monkeypatch.setattr("jobquill.core.alerts.push", lambda *a, **k: True)
+    mail about an application JobGambit can't place is still the person's to read (no AI here)."""
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda *a, **k: True)
     acme = [{"id": 1, "company": "Acme Robotics", "role": "Data Engineer", "status": "applied"}]
     items = checked(monkeypatch, [
         {**mail_("Jane Doe <jane.doe@acme-robotics.example>", "Your application at Acme Robotics",
@@ -305,7 +449,7 @@ def test_one_bad_mail_never_stops_the_check(home, monkeypatch):
             raise ValueError("embedded null character")
         pushed.append(title)
         return True
-    monkeypatch.setattr("jobquill.core.alerts.push", push)
+    monkeypatch.setattr("jobgambit.core.alerts.push", push)
     rows = [{"id": 1, "company": "Acme Robotics", "role": "Data Engineer", "status": "applied"},
             {"id": 2, "company": "Nordwind Labs", "role": "Data Analyst", "status": "applied"}]
     mails = [mail_("Jane <jane@acme-robotics.example>", "Invitation to an interview at Acme Robotics",
@@ -323,8 +467,8 @@ def test_one_bad_mail_never_stops_the_check(home, monkeypatch):
 
 
 def test_an_ai_time_with_a_timezone_still_reminds(home, monkeypatch):
-    from jobquill.core import ai
-    monkeypatch.setattr("jobquill.core.alerts.push", lambda *a, **k: True)
+    from jobgambit.core import ai
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda *a, **k: True)
     monkeypatch.setattr(mail, "triage", TRIAGE)
     monkeypatch.setattr(ai, "chosen", lambda *a, **k: None)  # as if an AI app were installed (CI has none)
     monkeypatch.setattr(ai, "answer", lambda *a, **k: mail.Triage(signal="interview", app_id=1, when="2099-10-27T15:00+01:00",
@@ -334,7 +478,7 @@ def test_an_ai_time_with_a_timezone_still_reminds(home, monkeypatch):
     at = next(iter(items.values()))["at"]
     assert len(at) == 16 and "+" not in at  # local time, no offset: every comparison and reminder works with it
     pushed = []
-    monkeypatch.setattr("jobquill.core.alerts.push", lambda event, title, body, **k: pushed.append(title) or True)
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda event, title, body, **k: pushed.append(title) or True)
     with db() as con:
         con.execute("insert into applications(id, company, role, status, data) values (2, 'Old', 'X', 'interview', ?)",
                     (json.dumps({"interview_at": "2099-10-28T14:00+00:00"}),))  # stored by an earlier version
@@ -342,12 +486,12 @@ def test_an_ai_time_with_a_timezone_still_reminds(home, monkeypatch):
                     (json.dumps({"interview_at": "2099-10-28T14:00"}),))
     frozen(monkeypatch, "2099-10-27T18:00")
     mail.reminders()
-    assert "JobQuill: interview tomorrow at 14:00 · Beta" in pushed
+    assert "JobGambit: interview tomorrow at 14:00 · Beta" in pushed
 
 
 def test_ai_triage_never_breaks_the_check(home, monkeypatch):
     """Any failure of the AI (not only its own errors: a missing command, a broken answer) leaves the rules to decide."""
-    from jobquill.core import ai
+    from jobgambit.core import ai
     monkeypatch.setattr(ai, "chosen", lambda *a, **k: None)  # as if an AI app were installed (CI has none)
     monkeypatch.setattr(ai, "answer", lambda *a, **k: (_ for _ in ()).throw(OSError("the AI command is gone")))
     assert TRIAGE(mail_("Jane <jane@acme.example>", "Hi", "Can we talk?"), []) is None
@@ -388,7 +532,7 @@ def test_wrong_link_is_undone_and_the_right_one_gets_the_status(home):
     """Filed by itself › Wrong? Link it: the wrong application loses the reply, conversation, number, time and the
     status the mail gave it; the right one gets them."""
     from fastapi.testclient import TestClient
-    from jobquill.app import server
+    from jobgambit.app import server
     c = TestClient(server.app, base_url="http://127.0.0.1", headers={"x-token": server.TOKEN})
     with db() as con:
         for i in (1, 2):
@@ -409,7 +553,7 @@ def test_wrong_link_is_undone_and_the_right_one_gets_the_status(home):
 
 def test_linking_an_interview_moves_the_application_forward(home):
     from fastapi.testclient import TestClient
-    from jobquill.app import server
+    from jobgambit.app import server
     c = TestClient(server.app, base_url="http://127.0.0.1", headers={"x-token": server.TOKEN})
     with db() as con:
         con.execute("insert into applications(id, company, role, status, data) values (9, 'Acme', 'Nurse', 'applied', '{}')")
@@ -425,7 +569,7 @@ def test_an_interview_that_mentions_registering_is_still_an_interview(home):
     """"Bitte registrieren Sie sich für den Termin" doesn't make an interview a company account mail (which would hide
     its application and its time)."""
     from fastapi.testclient import TestClient
-    from jobquill.app import server
+    from jobgambit.app import server
     c = TestClient(server.app, base_url="http://127.0.0.1", headers={"x-token": server.TOKEN})
     with db() as con:
         con.execute("insert into mail_items(msg_id, date, frm, subject, signal, snippet, body, candidates) values "
@@ -438,8 +582,8 @@ def test_an_account_mail_is_one_company_action(home, monkeypatch):
     """"Confirm your e-mail address" from a portal with ten applications: one action for the company, no question
     about which application."""
     from fastapi.testclient import TestClient
-    from jobquill.app import server
-    monkeypatch.setattr("jobquill.core.alerts.push", lambda *a, **k: True)
+    from jobgambit.app import server
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda *a, **k: True)
     with db() as con:
         for i, role in enumerate(["Werkstudent Fahrwerk", "Werkstudent Marketing"], 1):
             con.execute("insert into applications(id, company, role, status, data) values (?, 'Autowerk AG', ?, 'applied', '{}')", (i, role))
@@ -456,13 +600,13 @@ def test_an_account_mail_is_one_company_action(home, monkeypatch):
 
 def test_failing_check_alerts_and_keeps_its_place(home, monkeypatch):
     sent = []
-    monkeypatch.setattr("jobquill.core.alerts.send", lambda event, title, body, **k: sent.append(title) or True)
+    monkeypatch.setattr("jobgambit.core.alerts.send", lambda event, title, body, **k: sent.append(title) or True)
     monkeypatch.setattr(mail, "configured", lambda: True)
     monkeypatch.setattr(mail, "fetch", lambda since: (_ for _ in ()).throw(OSError("login refused")))
     mail._save({"seen": [], "last": "2026-10-20"})
     assert "login refused" in mail.hourly()
     mail.hourly()  # within 6 hours: no second alert
-    assert sent == ["JobQuill can't read your email"] and mail._state()["last"] == "2026-10-20"
+    assert sent == ["JobGambit can't read your email"] and mail._state()["last"] == "2026-10-20"
 
 
 def frozen(monkeypatch, when: str):
@@ -477,7 +621,7 @@ def frozen(monkeypatch, when: str):
 
 def test_interview_reminders_evening_morning_and_soon_each_once(home, monkeypatch):
     pushed = []
-    monkeypatch.setattr("jobquill.core.alerts.push", lambda event, title, body, **k: pushed.append((event, title)) or True)
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda event, title, body, **k: pushed.append((event, title)) or True)
     with db() as con:
         con.execute("insert into applications(id, company, role, status, data) values (1, 'Acme', 'Nurse', 'interview', ?)",
                     (json.dumps({"interview_at": "2099-10-28T14:00"}),))
@@ -485,9 +629,9 @@ def test_interview_reminders_evening_morning_and_soon_each_once(home, monkeypatc
                 "2099-10-28T12:00", "2099-10-28T13:00"):
         frozen(monkeypatch, now)
         mail.reminders()
-    assert pushed == [("interview", "JobQuill: interview tomorrow at 14:00 · Acme"),
-                      ("interview", "JobQuill: interview today at 14:00 · Acme"),
-                      ("interview", "JobQuill: interview at 14:00 (in 2 hours) · Acme")]
+    assert pushed == [("interview", "JobGambit: interview tomorrow at 14:00 · Acme"),
+                      ("interview", "JobGambit: interview today at 14:00 · Acme"),
+                      ("interview", "JobGambit: interview at 14:00 (in 2 hours) · Acme")]
 
 
 def test_a_silent_email_check_is_caught(home, monkeypatch):
@@ -495,12 +639,12 @@ def test_a_silent_email_check_is_caught(home, monkeypatch):
     the task is put back and the check runs now. At app start it only catches up, quietly (the computer was off)."""
     pushed, ran = [], []
     monkeypatch.setattr(mail, "configured", lambda: True)
-    monkeypatch.setattr("jobquill.core.alerts.push", lambda event, title, body, **k: pushed.append(title) or True)
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda event, title, body, **k: pushed.append(title) or True)
     monkeypatch.setattr(mail, "hourly", lambda: ran.append("check"))
-    monkeypatch.setattr("jobquill.core.scheduler.ensure", lambda *a, **k: ran.append("ensure"))
+    monkeypatch.setattr("jobgambit.core.scheduler.ensure", lambda *a, **k: ran.append("ensure"))
     mail._save({"seen": [], "last": "", "ok_at": "2026-01-01T08:00"})
     mail.watchdog(loud=True)
-    assert pushed == ["JobQuill's email check isn't running"] and ran == ["ensure", "check"]
+    assert pushed == ["JobGambit's email check isn't running"] and ran == ["ensure", "check"]
     pushed.clear(), ran.clear()
     mail.watchdog(loud=False)
     assert pushed == [] and ran == ["ensure", "check"]
@@ -545,9 +689,9 @@ def test_mail_checks_the_servers_certificate(monkeypatch):
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    monkeypatch.setenv("JOBQUILL_HOME", str(tmp_path))
-    monkeypatch.setattr("jobquill.core.alerts.send", lambda *a, **k: False)
-    monkeypatch.setattr("jobquill.core.alerts.desktop", lambda *a, **k: None)
+    monkeypatch.setenv("JOBGAMBIT_HOME", str(tmp_path))
+    monkeypatch.setattr("jobgambit.core.alerts.send", lambda *a, **k: False)
+    monkeypatch.setattr("jobgambit.core.alerts.desktop", lambda *a, **k: None)
     monkeypatch.setattr(mail, "triage", lambda m, cands: None)  # never a real AI call from a test (one is installed here)
     return tmp_path
 
@@ -572,7 +716,7 @@ def test_person_says_which_application(home):
     """Mail to check › Which application?: the reply joins it with its status, and the next mail in that conversation
     links by itself."""
     from fastapi.testclient import TestClient
-    from jobquill.app import server
+    from jobgambit.app import server
     c = TestClient(server.app, base_url="http://127.0.0.1", headers={"x-token": server.TOKEN})
     with db() as con:
         con.execute("insert into applications(id, company, role, status, data) values (9, 'Acme', 'Nurse', 'applied', '{}')")
@@ -587,3 +731,71 @@ def test_person_says_which_application(home):
     assert row["status"] == "interview" and data["interview_at"] == "2099-01-05T09:30"
     assert data["threads"] == ["th9"] and data["refs"] == ["77123"]
     assert c.put("/api/applications/9", json={"interview_at": "javascript:x"}).status_code == 422
+
+
+def test_a_normal_password_gets_the_app_password_advice(home, monkeypatch):
+    """Gmail refuses a normal Google password with an IMAP alert: the person is told to make an app password."""
+    from fastapi.testclient import TestClient
+    from jobgambit.app import server
+    c = TestClient(server.app, base_url="http://127.0.0.1", headers={"x-token": server.TOKEN})
+
+    def refuse():
+        raise Exception("b'[ALERT] Application-specific password required: https://support.google.com/accounts/answer/185833 (Failure)'")
+    monkeypatch.setattr(mail, "test", refuse)
+    r = c.post("/api/email/test")
+    assert r.status_code == 422 and "app password made for JobGambit" in r.json()["detail"]
+
+
+
+
+def test_mail_triage_stops_at_a_usage_limit(home, monkeypatch):   # 0.28 P2: 10 failed calls in four days
+    from jobgambit.core import ai
+    monkeypatch.setattr("jobgambit.core.alerts.push", lambda *a, **k: True)
+    monkeypatch.setattr(mail, "triage", TRIAGE)
+    monkeypatch.setattr(ai, "chosen", lambda *a, **k: None)  # as if an AI app were installed (CI has none)
+    calls = []
+    monkeypatch.setattr(ai, "answer", lambda *a, **k: calls.append(1) or (_ for _ in ()).throw(ai.UsageLimit("limit reached")))
+    mails = [mail_(f"Jane Doe {i} <jane{i}@acme-robotics.example>", f"Your application at Acme Robotics ({i})",
+                   "Hi, could we have a quick chat next week?") for i in range(3)]
+    items = checked(monkeypatch, mails, [{"id": 1, "company": "Acme Robotics", "role": "Data Engineer", "status": "applied"}])
+    assert len(calls) == 1 and len(items) == 3 and not any("couldn't read" in (i["summary"] or "") for i in items.values())
+
+
+def test_a_check_every_five_hours_is_not_caught_as_silent_after_four(home, monkeypatch):
+    """A check set to every 5 hours (25 Nov): the 3-hour watchdog ran a full check, AI triage too, at every app start."""
+    from datetime import timedelta
+    from jobgambit.core import scheduler
+    ran = []
+    monkeypatch.setattr(mail, "configured", lambda: True)
+    monkeypatch.setattr(mail, "hourly", lambda: ran.append("check"))
+    monkeypatch.setattr(scheduler, "ensure", lambda *a, **k: None)
+    monkeypatch.setattr(scheduler, "mail_hours", lambda: 5)
+    mail._save({"seen": [], "last": "", "ok_at": (datetime.now() - timedelta(hours=4)).isoformat(timespec="minutes")})
+    mail.watchdog(loud=False)
+    assert ran == []
+    mail._save({"seen": [], "last": "", "ok_at": (datetime.now() - timedelta(hours=7)).isoformat(timespec="minutes")})
+    mail.watchdog(loud=False)
+    assert ran == ["check"]
+
+
+def test_the_needs_page_calls_the_check_stale_by_the_watchdogs_rule(home, monkeypatch):
+    """A check every 5 hours (1 Dec): Needs you said "hasn't worked since 17:05" from 20:05 on, 2 of every 5 hours."""
+    from datetime import timedelta
+    from fastapi.testclient import TestClient
+    from jobgambit.app import server
+    from jobgambit.core import scheduler
+    monkeypatch.setattr(mail, "configured", lambda: True)
+    monkeypatch.setattr(scheduler, "mail_hours", lambda: 5)
+    c = TestClient(server.app, base_url="http://127.0.0.1", headers={"x-token": server.TOKEN})
+    ago = lambda h: mail._save({"seen": [], "last": "", "ok_at": (datetime.now() - timedelta(hours=h)).isoformat(timespec="minutes")})
+    ago(4)
+    assert c.get("/api/mail/items").json()["stale"] is False
+    ago(7)
+    assert c.get("/api/mail/items").json()["stale"] is True
+
+
+def test_the_mail_tasks_repeat_is_read_from_its_xml():
+    from jobgambit.core import scheduler
+    assert scheduler.interval_hours("<Repetition><Interval>PT5H</Interval></Repetition>") == 5
+    assert scheduler.interval_hours("<Repetition><Interval>PT30M</Interval></Repetition>") == 0.5
+    assert scheduler.interval_hours("<Task/>") == 1  # an hourly task with no repeat of its own

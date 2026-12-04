@@ -5,15 +5,17 @@ import keyring
 import pytest
 from fastapi.testclient import TestClient
 
-from jobquill.core import ai, alerts, mail, secrets, sources
-from jobquill.core import profile as pf
-from jobquill.core.data import db
+from jobgambit.core import boards
+from jobgambit.core import net
+from jobgambit.core import ai, alerts, enrich, mail, queries, secrets
+from jobgambit.core import profile as pf
+from jobgambit.core.data import db
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     """A tmp home with an in-memory keyring: no test touches a real password store."""
-    monkeypatch.setenv("JOBQUILL_HOME", str(tmp_path))
+    monkeypatch.setenv("JOBGAMBIT_HOME", str(tmp_path))
     store = {}
     monkeypatch.setattr(keyring, "get_password", lambda s, n: store.get((s, n)))
     monkeypatch.setattr(keyring, "set_password", lambda s, n, v: store.__setitem__((s, n), v))
@@ -22,8 +24,63 @@ def home(tmp_path, monkeypatch):
 
 
 def client():
-    from jobquill.app import server
+    from jobgambit.app import server
     return TestClient(server.app, base_url="http://127.0.0.1", headers={"x-token": server.TOKEN})
+
+
+def _less(n=250):
+    """n filtered postings: thousands tie on one score in real data, so every third shares one."""
+    from datetime import date, timedelta
+    from jobgambit.core.data import db
+    reasons = ["[weak] a", "[abroad] b", "[old] c", "off-topic d"]
+    with db() as con:
+        con.executemany("insert into jobs(key, title, company, location, country, url, status, score, why, first_seen) "
+                        "values (?, ?, 'Acme', 'Berlin', ?, ?, 'filtered', ?, ?, ?)",
+                        [(f"k{i:03}", f"Engineer {i}", "FR" if i % 10 == 0 else "DE", f"https://x/{i}", 20 if i % 3 else i,
+                          reasons[i % 4], (date.today() - timedelta(days=i % 40)).isoformat()) for i in range(n)])
+
+
+def test_less_relevant_comes_in_pages_that_never_repeat(home):
+    """Opening Less relevant sent all 89,077 hidden postings at once (81 MB, 2.2 s): it comes in pages of 100 now, in
+    a fixed order (thousands tie on one score: without a last key pages repeat rows), filtered on the server."""
+    _less()
+    c = client()
+    for sort in ("fit", "new", "deadline"):
+        seen, offset = [], 0
+        while True:
+            page = c.get(f"/api/board?show=filtered&sort={sort}&offset={offset}").json()
+            seen += [r["key"] for r in page["rows"]]
+            offset += 100
+            if offset >= page["total"]:
+                break
+        assert len(seen) == len(set(seen)) == 250, sort
+    got = c.get("/api/board?show=filtered&reason=abroad&country=DE&q=engineer 1").json()
+    assert got["rows"] and all(r["reason"] == "abroad" and r["country"] in ("DE", "") and "engineer 1" in r["title"].lower()
+                                for r in got["rows"])
+    assert set(c.get("/api/board?show=filtered").json()["countries"]) == {"DE", "FR"}
+    week = c.get("/api/board?show=filtered&days=7").json()
+    assert week["total"] == sum(1 for i in range(250) if i % 40 <= 7)
+
+
+def test_the_reason_counts_match_the_rows(home):
+    _less(80)
+    c = client()
+    first = c.get("/api/board?show=filtered&country=DE").json()
+    for reason, n in first["counts"].items():
+        assert c.get(f"/api/board?show=filtered&country=DE&reason={reason}&limit=500").json()["total"] == n, reason
+    assert sum(first["counts"].values()) == first["total"] and first["counts"]["offtopic"] > 0
+    assert c.get("/api/board?show=filtered&offset=100").json()["counts"] is None  # the next pages don't count again
+
+
+def test_quit_waits_for_a_running_search_unless_told(home, monkeypatch):
+    """Quitting in the middle of a search cut it off (20 Nov): it asks first now."""
+    from jobgambit.app import server
+    from jobgambit.core import search
+    monkeypatch.setitem(search.STATUS, "running", True)
+    monkeypatch.setattr(server, "SERVER", type("S", (), {"should_exit": False})())
+    c = client()
+    assert c.post("/api/quit", json={}).status_code == 409 and not server.SERVER.should_exit
+    assert c.post("/api/quit", json={"force": True}).status_code == 200 and server.SERVER.should_exit
 
 
 def test_csv_export_never_runs_formulas(home):
@@ -43,7 +100,7 @@ def test_older_preferences_file_still_loads(home):
 
 
 def test_ask_rejects_denied_keys_and_bad_values_and_returns_a_diff(home, monkeypatch):
-    from jobquill.app import settings_api
+    from jobgambit.app import settings_api
     pf.write("preferences", {"places": ["Berlin"], "job_types": ["full_time", "internship"], "email": {"address": "a@b.de"}})
     seen = {}
     answer = settings_api.AskAnswer(reply="I'll add Munich and drop internships.", changes=[
@@ -95,13 +152,15 @@ def test_mail_test_reads_and_sends_itself_a_mail(home, monkeypatch):
         def __exit__(self, *a): pass
         def login(self, user, pw): calls.append(("smtp login", user, pw))
         def send_message(self, msg): calls.append(("sent", msg["To"], msg["Subject"]))
+        def quit(self): pass
+        def close(self): pass
 
     monkeypatch.setattr(mail.imaplib, "IMAP4_SSL", Imap)
     monkeypatch.setattr(mail.smtplib, "SMTP_SSL", Smtp)
     assert "ana@gmail.com" in mail.test()
     assert ("imap login", "ana@gmail.com", "abcdefghijklmnop") in calls and ("smtp", "smtp.gmail.com", 465) in calls
-    assert ("sent", "ana@gmail.com", "JobQuill is connected") in calls
-    assert mail.SKIP.search("ana@gmail.com jobquill is connected")  # its own mails are never read as replies
+    assert ("sent", "ana@gmail.com", "JobGambit is connected") in calls
+    assert mail.SKIP.search("ana@gmail.com jobgambit is connected")  # its own mails are never read as replies
 
 
 def test_email_alert_channel(home, monkeypatch):
@@ -110,7 +169,7 @@ def test_email_alert_channel(home, monkeypatch):
     monkeypatch.setattr(mail, "settings", lambda: {"address": "ana@gmail.com"})
     monkeypatch.setattr(mail, "send", lambda to, subject, body: sent.append((to, subject)))
     pf.write("preferences", {"alert_events": ["interview"], "alert_email": True})
-    assert alerts.send("interview", "JobQuill: Acme", "interview") is True and sent == [("ana@gmail.com", "JobQuill: Acme")]
+    assert alerts.send("interview", "JobGambit: Acme", "interview") is True and sent == [("ana@gmail.com", "JobGambit: Acme")]
     assert alerts.send("matches", "x", "y") is False and len(sent) == 1  # an event that's off
     assert alerts.send("test", "t", "b", True, only=[]) is False and len(sent) == 1  # a channel's own test: no email copy
     pf.write("preferences", {"alert_events": ["interview"], "alert_email": False})
@@ -120,25 +179,25 @@ def test_email_alert_channel(home, monkeypatch):
 def test_alert_channels_are_masked_added_and_removed(home):
     c = client()
     assert c.post("/api/alerts/channels", json={"url": "nonsense"}).status_code == 422
-    r = c.post("/api/alerts/channels", json={"url": "ntfy://jobquill-q7x2m9k4pz"})
+    r = c.post("/api/alerts/channels", json={"url": "ntfy://jobgambit-q7x2m9k4pz"})
     assert r.status_code == 200 and r.json()["channels"][0]["kind"] == "Phone (ntfy)"
     got = c.get("/api/alerts").json()
-    assert "jobquill-q7x2m9k4pz" not in json.dumps(got) and got["channels"][0]["label"].startswith("ntfy://jobq")
+    assert "jobgambit-q7x2m9k4pz" not in json.dumps(got) and got["channels"][0]["label"].startswith("ntfy://jobg")
     assert c.delete("/api/alerts/channels/0").json()["channels"] == [] and alerts.urls() == []
 
 
 def test_telegram_finds_the_chat(monkeypatch):
     token = "123456789:AAHfakeTokenForTests_abcdefghij"
     calls = []
-    monkeypatch.setattr(sources, "get_json", lambda url: calls.append(url) or {"result": [
+    monkeypatch.setattr(net, "get_json", lambda url: calls.append(url) or {"result": [
         {"message": {"chat": {"id": 111}}}, {"message": {"chat": {"id": 4242}, "text": "hi"}}]})
     assert alerts.telegram(token) == f"tgram://{token}/4242" and calls == [f"https://api.telegram.org/bot{token}/getUpdates"]
-    monkeypatch.setattr(sources, "get_json", lambda url: {"result": []})
+    monkeypatch.setattr(net, "get_json", lambda url: {"result": []})
     with pytest.raises(ValueError, match="message first"):
         alerts.telegram(token)
     with pytest.raises(ValueError, match="bot token"):
         alerts.telegram("not a token")
-    monkeypatch.setattr(sources, "get_json", lambda url: (_ for _ in ()).throw(RuntimeError("HTTP 401")))
+    monkeypatch.setattr(net, "get_json", lambda url: (_ for _ in ()).throw(RuntimeError("HTTP 401")))
     with pytest.raises(ValueError, match="didn't accept"):
         alerts.telegram(token)
 
@@ -146,7 +205,7 @@ def test_telegram_finds_the_chat(monkeypatch):
 
 
 def test_patch_and_ask_dedupe_lists(home, monkeypatch):
-    from jobquill.app import settings_api
+    from jobgambit.app import settings_api
     c = client()
     assert c.patch("/api/preferences", json={"places": ["Munich", "munich ", "Berlin", "Munich"],
                                              "keywords": {"de": ["KI", "ki", "Daten"]}}).status_code == 200
@@ -159,9 +218,9 @@ def test_patch_and_ask_dedupe_lists(home, monkeypatch):
 
 def test_a_connected_channel_isnt_added_twice(home):
     c = client()
-    assert "existing" not in c.post("/api/alerts/channels", json={"url": "ntfy://jobquill-q7x2m9k4pz"}).json()
-    r = c.post("/api/alerts/channels", json={"url": "ntfy://jobquill-q7x2m9k4pz/"}).json()
-    assert r["existing"] is True and len(r["channels"]) == 1 and alerts.urls() == ["ntfy://jobquill-q7x2m9k4pz"]
+    assert "existing" not in c.post("/api/alerts/channels", json={"url": "ntfy://jobgambit-q7x2m9k4pz"}).json()
+    r = c.post("/api/alerts/channels", json={"url": "ntfy://jobgambit-q7x2m9k4pz/"}).json()
+    assert r["existing"] is True and len(r["channels"]) == 1 and alerts.urls() == ["ntfy://jobgambit-q7x2m9k4pz"]
 
 
 def test_setup_step_is_kept(home):
@@ -174,31 +233,48 @@ def test_extract_text_from_a_letter(home):
     c = client()
     r = c.post("/api/extract-text?name=letter.txt", content="Dear team, I built the scheduler.".encode())
     assert r.json() == {"text": "Dear team, I built the scheduler."}
-    assert c.post("/api/extract-text?name=scan.pdf", content=b"not a pdf").status_code == 422
+    r = c.post("/api/extract-text?name=scan.pdf", content=b"%PDF-1.4 cut short")  # what a file is goes by its bytes
+    assert r.status_code == 422 and "damaged" in r.json()["detail"] and r.json()["detail"].endswith("Or paste the text.")
+    assert c.post("/api/extract-text?name=letter.pdf", content=b"\x00\x01\x02 binary").status_code == 422
 
 
 def test_openings_come_from_the_cv(home, monkeypatch):
-    from jobquill.app import setup_api
+    from jobgambit.app import setup_api
     pf.write("profile", {"basics": {"name": "Ana", "headline": "Nurse"},
                          "experience": [{"id": "e1", "title": "Nurse", "org": "Charité", "bullets": [{"id": "b1", "text": "Cared for 12 patients"}]}]})
     seen = {}
     fake = setup_api.Openings(openings=[{"style": s, "text": f"{s} opening"} for s in ("Direct", "Story", "Warm")])
     monkeypatch.setattr(ai, "chosen", lambda *a, **k: None)
-    monkeypatch.setattr(ai, "answer", lambda prompt, model, agent, timeout=600: seen.setdefault("prompt", prompt) and fake)
+    monkeypatch.setattr(ai, "answer", lambda prompt, model, agent, timeout=600, files=None: seen.setdefault("prompt", prompt) and fake)
     r = client().post("/api/suggest/openings", json={"tone": "friendly", "length": "short"})
     assert [o["style"] for o in r.json()["openings"]] == ["Direct", "Story", "Warm"]
     assert "Cared for 12 patients" in seen["prompt"] and "friendly" in seen["prompt"] and "<untrusted>" in seen["prompt"]
 
 
+def test_writing_helpers_learn_a_style_on_both_pages(home, monkeypatch):
+    """Setup step 6 and Profile › Writing share one part (parts/writing_helpers.html): a letter's voice becomes letter
+    instructions, and the letter's length is left to its own setting."""
+    seen = {}
+    style = pf.Style(markdown="# Letter instructions\n- Plain verbs\n\n## Banned phrases\n- synergy")
+    monkeypatch.setattr(ai, "chosen", lambda *a, **k: None)
+    monkeypatch.setattr(ai, "answer", lambda prompt, model, agent, timeout=600, files=None: seen.setdefault("prompt", prompt) and style)
+    c = client()
+    r = c.post("/api/suggest/style", json={"answers": {"source": "letters they wrote themselves"}, "sample": "Dear team, I built the ward rota."})
+    assert r.json()["markdown"] == style.markdown and "ward rota" in seen["prompt"] and "not its length" in seen["prompt"]
+    for page in ("setup", "profile"):
+        assert 'x-include="writing_helpers.html"' in c.get(f"/tabs/{page}.html").text, page
+    assert 'x-data="writingHelpers"' in c.get("/tabs/parts/writing_helpers.html").text
+
+
 def test_setup_missing_fresh_and_configured(home, monkeypatch):
-    from jobquill.core import prompts
+    from jobgambit.core import prompts
     fresh, later, prefs = ["details", "style", "design", "email", "alerts", "search", "documents"], ["style"], {}
     c = client()
     assert c.get("/api/setup/missing").json()["missing"] == fresh
     pf.write("preferences", {"design": "modern", "search_time": "09:00", "setup_hidden": ["email"], "setup_done": True, **prefs})
     pf.write("style", prompts.load("default_style"))  # the default style isn't their own yet
     pf.write("answers", {"Notice period": "1 month"})
-    alerts.set_urls(["ntfy://jobquill-q7x2m9k4pz"])
+    alerts.set_urls(["ntfy://jobgambit-q7x2m9k4pz"])
     assert c.post("/api/upload-folder/files?name=..%2FBachelor.pdf", content=b"%PDF").json()["documents"] == ["Bachelor.pdf"]
     assert c.post("/api/upload-folder/files?name=run.exe", content=b"MZ").status_code == 422
     assert c.get("/api/setup/missing").json()["missing"] == later
@@ -210,7 +286,7 @@ def test_setup_missing_fresh_and_configured(home, monkeypatch):
 def test_ask_splits_a_mixed_request_and_saves_nothing(home, monkeypatch):
     """One sentence -> settings, CV instructions, letter instructions (banned list kept), application details and a CV
     request handed to the merge; nothing is written before Apply."""
-    from jobquill.app import settings_api, setup_api
+    from jobgambit.app import settings_api, setup_api
     pf.write("preferences", {"places": ["Berlin"]})
     pf.write("cv_rules", "# CV instructions\n- Lead with robotics")
     pf.write("style", "# Letter\n- Formal\n\n## Banned phrases\n- passionate\n")
@@ -242,19 +318,22 @@ def test_ask_splits_a_mixed_request_and_saves_nothing(home, monkeypatch):
 def test_applied_jobs_never_show_or_get_a_second_application(home):
     """The same posting, or the same job on another site (same company, near-identical title), counts as applied:
     the Board hides it and no draft starts. Saved-for-later applications don't count."""
-    from jobquill.core import apply, posting
-    from jobquill.core.data import db
+    from jobgambit.core import apply, posting
+    from jobgambit.core.data import db
     k1 = posting.save({"url": "https://a.example/1", "title": "ML Engineer (m/w/d)", "company": "Acme GmbH", "description": "d"})
     k2 = posting.save({"url": "https://b.example/2", "title": "ML Engineer", "company": "ACME", "description": "d"})
     k3 = posting.save({"url": "https://c.example/3", "title": "Data Analyst", "company": "Acme GmbH", "description": "d"})
     k4 = posting.save({"url": "https://d.example/4", "title": "Robotics Engineer", "company": "Beta AG", "description": "d"})
     k5 = posting.save({"url": "https://e.example/5", "title": "ML Innovation Engineer", "company": "Acme", "description": "d"})
+    k6 = posting.save({"url": "https://f.example/6", "title": "ML Engineer", "company": "Acme Tech Innovation", "description": "d"})
+    k7 = posting.save({"url": "https://g.example/7", "title": "ML Engineer", "company": "Gamma", "description": "d"})
     with db() as con:
         con.execute("insert into applications(job_key, company, role, date_applied, status) values (?, 'Acme GmbH', 'ML Engineer', '2026-10-01', 'applied')", (k1,))
         con.execute("insert into applications(job_key, company, role, date_applied, status) values ('x', 'Beta AG', 'Robotics Engineer', '2026-10-02', 'pending')")
         con.execute("update jobs set status='applied' where key=?", (k1,))
     keys = [r["key"] for r in client().get("/api/board?show=open").json()]
     assert k2 not in keys and k3 in keys and k4 in keys and k5 in keys  # twin hidden; other roles and saved-for-later stay
+    assert k6 not in keys and k7 in keys  # another name of the same employer hidden; another employer's same title stays
     assert client().get(f"/api/apply/{k2}").json()["applied"]["date_applied"] == "2026-10-01"
     try:
         apply.draft(k2)
@@ -278,7 +357,7 @@ def test_instruction_added_while_applying(home):
 def test_writing_box_builds_on_the_unsaved_editors_and_touches_writing_only(home, monkeypatch):
     """Profile › Writing's AI box: the editors' unsaved text goes in, only writing settings and the two instructions come
     out (a language wish becomes doc_language); application details and CV facts are never touched from there."""
-    from jobquill.app import settings_api
+    from jobgambit.app import settings_api
     pf.write("preferences", {"places": ["Berlin"]})
     seen = {}
     answer = settings_api.AskAnswer(reply="English from now on.", changes=[{"key": "doc_language", "value_json": '"en"'},
@@ -295,7 +374,7 @@ def test_writing_box_builds_on_the_unsaved_editors_and_touches_writing_only(home
 
 
 def test_board_notes_applied_count_and_missed_postings(home, monkeypatch):
-    from jobquill.core import sites
+    from jobgambit.core import sites
     monkeypatch.setattr(sites, "learn", lambda *a, **k: None)  # no network
     c = client()
     text = "Acme GmbH is hiring a Robotics Engineer in Munich. " + "You build robot software in Python and C++. " * 12
@@ -311,33 +390,59 @@ def test_board_notes_applied_count_and_missed_postings(home, monkeypatch):
 
 
 def test_asked_missing_counts_keywords_the_cv_lacks(home):
-    from jobquill.core import check
-    from jobquill.core.data import home as data_home
+    """The skills postings asked for that the person doesn't have, matched as the fit score matches them (the skill map):
+    "KI" in "parking" is no ask; an older application without its posting counts by its keyword list."""
+    from jobgambit.core import check
+    from jobgambit.core.data import home as data_home
     master = pf.folder() / pf.FILES["profile"]
     master.parent.mkdir(parents=True, exist_ok=True)
-    master.write_text("skills: [Python, ROS 2]", encoding="utf-8")
-    for i, kws in enumerate([["Python", "Kubernetes", "Rust"], ["Kubernetes", "ROS 2"]]):
+    master.write_text("skills: {Tools: [Python, ROS 2]}", encoding="utf-8")
+    pf.write("skill_map", {"concepts": [{"id": i, "kind": "tool", "name": n, "aliases": a, "implied_by": []} for i, n, a in
+                                        [("k8s", "Kubernetes", ["K8s"]), ("rust", "Rust", []), ("ai", "AI", ["KI"])]]})
+    postings = ["Your profile\nPython\nKubernetes (K8s)\nRust", "Your profile\nK8s and ROS 2\nFree parking"]
+    for i, text in enumerate(postings):
         d = data_home() / "applications" / f"app{i}"
         d.mkdir(parents=True)
-        (d / "fit.json").write_text(json.dumps({"keywords": kws}), encoding="utf-8")
+        (d / "posting.md").write_text(text, encoding="utf-8")
     (data_home() / "applications" / "old").mkdir()
     (data_home() / "applications" / "old" / "job.yaml").write_text("keywords: [Rust, Kubernetes]\n", encoding="utf-8")
-    assert check.asked_missing() == [("kubernetes", 3), ("rust", 2)]
+    assert check.asked_missing() == [("Kubernetes", 3), ("Rust", 2)]
 
 
 def test_source_that_finds_nothing_three_times_sends_one_alert(home, monkeypatch):
-    from jobquill.core import search
+    from jobgambit.core import search
     sent = []
     pf.write("preferences", {**pf.Preferences().model_dump(), "targets": [{"code": "DE"}], "titles": ["Robotics Engineer"], "remote": "onsite"})
-    monkeypatch.setattr(search, "pack_sources", lambda cc: ({}, {}, {"emptyfeed"}))
-    monkeypatch.setattr(sources, "global_boards", lambda cc: {"emptyfeed": lambda q, ctx: []})
+    monkeypatch.setattr(queries, "pack_sources", lambda cc: ({}, {}, {"emptyfeed"}))
+    monkeypatch.setattr(boards, "global_boards", lambda cc: {"emptyfeed": lambda q, ctx: []})
     monkeypatch.setattr(alerts, "send", lambda event, title, body, **k: sent.append((event, title)))
     for name in ("seed", "probe", "learn_all"):
         monkeypatch.setattr(search.sites, name, lambda *a, **k: 0)
     monkeypatch.setattr(search.sites, "active", lambda: [])
-    monkeypatch.setattr(search, "enrich", lambda *a, **k: None)
+    monkeypatch.setattr(enrich, "enrich", lambda *a, **k: None)
     monkeypatch.setattr(search, "after_search", lambda *a, **k: None)
     for _ in range(4):
         search.run()
     assert search.health()["emptyfeed"]["streak"] == 4
     assert [e for e, _ in sent] == ["sources"] and "emptyfeed" in sent[0][1]  # once, on the third empty run
+
+
+def test_a_missed_posting_says_whether_the_search_had_seen_it(home, monkeypatch):
+    """A link the person pastes that no search found: was the job never seen, or seen and filtered (and why)?"""
+    from jobgambit.core import posting, sites
+    monkeypatch.setattr(sites, "learn", lambda *a, **k: None)
+    text = "We build perception for drones and need computer vision engineers with Python and C++. " * 8
+    pages = {"https://acme.example/jobs/cv": {"title": "Computer Vision Engineer (m/f/d)", "company": "Acme", "description": text},
+             "https://acme.example/jobs/new": {"title": "Software Developer", "company": "Acme", "description": text}}
+    monkeypatch.setattr(posting, "read_url", lambda url: dict(pages[url]))
+    with db() as con:
+        con.execute("insert into jobs(key, title, company, url, source, status, why, first_seen, data) values "
+                    "('acme_cv', 'Computer Vision Engineer', 'Acme GmbH', 'https://linkedin/1', 'linkedin', 'filtered', '[junk] ', '2026-10-08', '{}')")
+    why = {}
+    for url in pages:
+        key = client().post("/api/jobs/intake", json={"url": url}).json()["key"]
+        with db() as con:
+            why[url] = json.loads(con.execute("select data from jobs where key=?", (key,)).fetchone()[0]).get("missed_why")
+    assert why == {"https://acme.example/jobs/cv": "seen 2026-10-08 as filtered [junk]", "https://acme.example/jobs/new": "never seen"}
+
+

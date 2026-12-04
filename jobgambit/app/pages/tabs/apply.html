@@ -1,0 +1,282 @@
+<div x-data="applyFlow">
+  <a class="back" href="#board" @click.prevent="$store.app.show('board')">
+    <svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-chevron-left"/></svg><span x-text="t('tabs.board')"></span></a>
+
+  <div class="list" x-show="loading" aria-busy="true" :aria-label="t('apply.loading')">
+    <template x-for="n in 4" :key="n"><div class="item"><span class="skeleton sk-line"></span></div></template>
+  </div>
+  <div class="msg bad" x-show="!loading && !job" role="alert">
+    <span x-text="err || t('apply.not_found')"></span> <button class="btn sm" @click="init()" x-text="t('board.retry')"></button>
+  </div>
+
+<template x-if="job">
+<div>
+  <div class="page-head">
+    <div>
+      <h1 x-text="job.title || fit?.role || t('board.untitled')"></h1>
+      <p class="small">
+        <span x-text="job.company || fit?.company"></span>
+        <a class="ex-link" x-show="job.url" :href="job.url" target="_blank" rel="noopener">
+          <span x-text="t('applications.open_posting')"></span><span class="sr-only" x-text="t('board.new_tab')"></span></a>
+        <span class="badge" x-show="applicants" :title="t('board.applicants_d')" x-text="applicants?.text"></span>
+      </p>
+    </div>
+  </div>
+
+  <ol class="flow" :aria-label="t('apply.steps')">
+    <template x-for="(s, i) in STEPS" :key="s">
+      <li :class="i < stepNo() && 'done'" :aria-current="i === stepNo() ? 'step' : null">
+        <span class="dot" aria-hidden="true">
+          <svg class="i sm" x-show="i < stepNo()"><use href="/static/icons.svg#i-check"/></svg><span x-show="i >= stepNo()" x-text="i + 1"></span>
+        </span>
+        <span x-text="t('apply.step.' + s)"></span>
+      </li>
+    </template>
+  </ol>
+
+  <div class="msg warn" x-show="missing.length" role="status">
+    <span x-text="t('apply.missing_setup')"></span>
+    <template x-for="(k, i) in missing" :key="k">
+      <span><span x-show="i" aria-hidden="true"> · </span><a :href="'#' + fixAt(k).join('/')" @click.prevent="$store.app.show(...fixAt(k))"
+         x-text="t('apply.ready.' + k)"></a></span></template>
+  </div>
+  <div class="msg info" x-show="applied && !['review', 'ready'].includes(stage)" role="status">
+    <span x-text="applied && t('apply.applied_already', {date: fmtDate(applied.date_applied), role: applied.role, company: applied.company})"></span>
+    <a href="#applications" @click.prevent="$store.app.show('applications')" x-text="t('tabs.applications')"></a>
+  </div>
+  <div class="actions stop-row" x-show="stage && !['new', 'drafting'].includes(stage) && !done">
+    <span class="small inline" x-show="prop?.language"><label for="doc-lang" x-text="t('apply.doc_language')"></label>
+      <select id="doc-lang" class="auto" :disabled="!!busy" @change="const l = $event.target.value; $event.target.value = prop.language; startOver('', l)">
+        <template x-for="l in [...new Set([prop?.language, ...LANGS])]" :key="l">
+          <option :value="l" :selected="l === prop?.language" x-text="langName(l)"></option></template>
+      </select></span>
+    <button class="btn ghost sm" :disabled="!!busy" @click="startOver()" :title="t('apply.start_over_hint')">
+      <svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-refresh-cw"/></svg><span x-text="t('apply.start_over')"></span></button>
+    <button class="btn ghost sm" :disabled="!!busy" @click="pause()" :title="t('apply.pause_hint')" x-text="t('apply.pause')"></button>
+  </div>
+  <div class="msg info busy-note" x-show="busy" role="status"><span class="spinner" aria-hidden="true"></span><span x-text="busy"></span></div>
+  <div class="msg bad" x-show="err" role="alert">
+    <span x-text="err"></span> <button class="btn sm" x-show="!!again" @click="again()" x-text="t('board.retry')"></button>
+  </div>
+
+  <!-- 1 Review: one block per part of the CV, Before | After row by row; then the letter. Change text uses the same blocks. -->
+  <template x-if="prop && stage === 'review'">
+    <div>
+      <div class="msg bad" x-show="fit?.blockers?.length" role="alert"><b x-text="t('apply.blockers')"></b> <span x-text="fit?.blockers?.join(' · ')"></span></div>
+      <p class="small" x-show="fit?.deadline || job.deadline"><span x-text="t('apply.deadline')"></span> <b x-text="fmtDate(fit?.deadline || job.deadline)"></b></p>
+      <section class="panel rev-bar">
+        <h2 class="sub" x-text="prop.final ? t('apply.change_text') : t('apply.review_title')"></h2>
+        <p class="small muted" x-text="prop.final ? t('apply.final_intro') : t('apply.review_intro')"></p>
+        <template x-for="terms in [prop.terms || []]"><div x-include="keywords.html"></div></template>
+        <p class="small msg warn" x-show="prop.missed?.length"><b x-text="t('apply.missed')"></b> <span x-text="prop.missed?.join(' · ')"></span></p>
+      </section>
+
+      <template x-for="s in prop.sections || []" :key="s.id">
+        <details class="panel sbs" :open="prop.final || todo(s).length > 0">
+          <summary class="sbs-head">
+            <h3 x-text="title(s)"></h3>
+            <span class="badge" x-show="s.out" x-text="t('apply.left_out')"></span>
+            <span class="badge warn" x-show="todo(s).some(c => c.flag)"><svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-alert-triangle"/></svg><span x-text="t('apply.check_this')"></span></span>
+            <span class="count small muted" x-show="!prop.final" x-text="todo(s).length ? t('apply.n_changed', {n: todo(s).length}) : t('apply.unchanged')"></span>
+          </summary>
+          <div class="sbs-cols" aria-hidden="true"><span x-text="t('apply.before')"></span><span x-text="t('apply.after')"></span></div>
+          <template x-for="(a, k) in s.after" :key="a.id">
+            <div class="sbs-line" :class="'on-' + chosen(s, a)">
+              <template x-if="toggles(s, a)">
+                <button type="button" class="sbs-row" @click="toggle(a.card)" :aria-pressed="(dec[a.card].decision !== 'reject').toString()"
+                        :title="t(dec[a.card].decision === 'reject' ? 'apply.click_after' : 'apply.click_before')">
+                  <span class="cell was" :data-label="t('apply.before')"><template x-for="(w, j) in cells(s, k)[0]" :key="j"><span :class="[w.op, w.b && 'b']" x-text="w.t"></span></template></span>
+                  <span class="cell now" :data-label="t('apply.after')"><template x-for="(w, j) in cells(s, k)[1]" :key="j"><span :class="[w.op, w.b && 'b']" x-text="w.t"></span></template><span class="tag" x-show="!dec[a.card].text" x-text="t('apply.left_out')"></span><span class="tag" x-show="a.moved" :class="orderOff(s) && 'off'" x-text="a.moved && t('apply.moved_' + a.moved)"></span>
+                    <span class="flag" x-show="card(a.card).flag"><svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-alert-triangle"/></svg> <span x-text="card(a.card).reason || t('apply.flagged')"></span></span>
+                    <span class="sr-only" x-text="t(dec[a.card].decision === 'reject' ? 'apply.kept_before' : 'apply.kept_after')"></span></span>
+                </button>
+              </template>
+              <template x-if="!toggles(s, a)">
+                <div class="sbs-row">
+                  <div class="cell was" :data-label="t('apply.before')"><template x-for="(w, j) in cells(s, k)[0]" :key="j"><span :class="[w.op, w.b && 'b']" x-text="w.t"></span></template><span class="tag" x-show="!s.before[k].text" x-text="t('apply.not_before')"></span></div>
+                  <div class="cell now" :data-label="t('apply.after')">
+                    <template x-if="!(editing(s) && a.card)"><span><template x-for="(w, j) in cells(s, k)[1]" :key="j"><span :class="[w.op, w.b && 'b']" x-text="w.t"></span></template><span class="tag" x-show="!(a.card ? dec[a.card].text : a.text)" x-text="t('apply.left_out')"></span><span class="tag" x-show="a.moved" :class="orderOff(s) && 'off'" x-text="a.moved && t('apply.moved_' + a.moved)"></span><span class="tag" x-show="a.auto" x-text="t('apply.auto_row')"></span></span></template>
+                    <template x-if="editing(s) && a.card">
+                      <div class="stack">
+                        <textarea x-model="dec[a.card].text" @input="dec[a.card].decision = 'accept'" :aria-label="title(s) + ', ' + t('apply.after')"></textarea>
+                        <input x-model="dec[a.card].comment" :placeholder="t('apply.ask_ai_hint')" :aria-label="t('apply.ask_ai_hint')">
+                      </div>
+                    </template>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </template>
+          <div class="sbs-foot" x-show="!prop.final && todo(s).length">
+            <div class="seg" role="radiogroup" :aria-label="title(s)">
+              <template x-for="d in ['accept', 'reject']" :key="d">
+                <button role="radio" :aria-checked="(blockState(s) === d).toString()" @click="setBlock(s, d)" x-text="t(d === 'accept' ? 'apply.keep_after' : 'apply.keep_before')"></button>
+              </template>
+            </div>
+            <button class="btn ghost sm" x-show="s.kind !== 'projects'" @click="edits[s.id] = !edits[s.id]" :aria-pressed="(!!edits[s.id]).toString()">
+              <svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-pencil"/></svg><span x-text="edits[s.id] ? t('apply.show_changes') : t('apply.edit')"></span></button>
+            <label class="small" x-show="s.order && s.kind !== 'projects' && !card(s.order)?.same">
+              <input type="checkbox" :checked="!orderOff(s)" @change="dec[s.order].decision = $event.target.checked ? 'accept' : 'reject'">
+              <span x-text="t('apply.new_order')"></span></label>
+          </div>
+        </details>
+      </template>
+
+      <section class="panel sbs letter" x-show="prop.letter.length">
+        <div class="sbs-head"><h3 x-text="t('apply.letter')"></h3>
+          <span class="count small muted" x-show="!prop.final" x-text="t('apply.letter_kept', {n: prop.letter.filter(c => dec[c.id].decision !== 'reject').length, of: prop.letter.length})"></span></div>
+        <div class="grid letter-head">
+          <label class="field"><span x-text="t('apply.subject')"></span><input x-model="head.subject"></label>
+          <label class="field"><span x-text="t('apply.salutation')"></span><input x-model="head.salutation"></label>
+        </div>
+        <div class="sbs-cols" aria-hidden="true"><span x-text="t('apply.based_on')"></span><span x-text="t('apply.paragraph')"></span></div>
+        <template x-for="c in prop.letter" :key="c.id">
+          <div class="sbs-line" :class="'on-' + (dec[c.id].decision === 'reject' ? 'off' : 'now')">
+            <div class="sbs-row">
+              <div class="cell was" :data-label="t('apply.based_on')">
+                <template x-for="(f, j) in c.based || []" :key="j"><p class="fact"><span class="where" x-show="f.where" x-text="f.where"></span><span x-text="f.text"></span></p></template>
+                <span class="tag" x-show="!(c.based || []).length" x-text="c.reason || t('apply.based_none')"></span>
+              </div>
+              <div class="cell now" :data-label="t('apply.paragraph')">
+                <template x-if="!editing({id: 'letter'})">
+                  <button type="button" class="para" @click="toggle(c.id)" :aria-pressed="(dec[c.id].decision !== 'reject').toString()"
+                          :title="t(dec[c.id].decision === 'reject' ? 'apply.click_keep' : 'apply.click_leave')">
+                    <span x-text="dec[c.id].text"></span><span class="tag" x-show="dec[c.id].decision === 'reject'" x-text="t('apply.left_out')"></span></button>
+                </template>
+                <template x-if="editing({id: 'letter'})">
+                  <div class="stack">
+                    <textarea x-model="dec[c.id].text" @input="dec[c.id].decision = 'accept'" :aria-label="c.section"></textarea>
+                    <input x-model="dec[c.id].comment" :placeholder="t('apply.ask_ai_hint')" :aria-label="t('apply.ask_ai_hint')">
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+        </template>
+        <div class="sbs-foot" x-show="!prop.final">
+          <button class="btn ghost sm" @click="edits.letter = !edits.letter" :aria-pressed="(!!edits.letter).toString()">
+            <svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-pencil"/></svg><span x-text="edits.letter ? t('apply.show_changes') : t('apply.edit')"></span></button>
+        </div>
+      </section>
+
+      <details class="panel more" x-show="!prop.final">
+        <summary x-text="t('apply.more')"></summary>
+        <div class="stack">
+          <form class="add-rule" @submit.prevent="startOver(redo)" :aria-label="t('apply.redo_title')">
+            <label class="small" for="redo-in" x-text="t('apply.redo_title')"></label>
+            <div class="inline">
+              <input id="redo-in" x-model="redo" :placeholder="t('apply.redo_hint')">
+              <button class="btn sm" :disabled="!redo.trim() || !!busy" x-text="t('apply.redo_go')"></button>
+            </div>
+            <p class="small muted" x-text="t('apply.redo_note')"></p>
+          </form>
+          <form class="add-rule" @submit.prevent="addRule()" :aria-label="t('apply.rule_title')">
+            <label class="small" for="rule-in" x-text="t('apply.rule_title')"></label>
+            <div class="inline">
+              <select x-model="ruleFor" :aria-label="t('apply.rule_for')">
+                <option value="cv_rules" x-text="t('apply.cv')"></option><option value="style" x-text="t('apply.letter')"></option></select>
+              <input id="rule-in" x-model="rule" :placeholder="t('apply.rule_hint')">
+              <button class="btn sm" :disabled="!rule.trim()" x-text="t('apply.rule_add')"></button>
+            </div>
+            <p class="small muted" role="status" x-text="ruleNote || t('apply.rule_note')"></p>
+          </form>
+          <div><button type="button" class="btn sm" @click="$store.app.show('profile', 'writing')" :title="t('apply.edit_instructions_d')">
+            <svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-pencil"/></svg><span x-text="t('apply.edit_instructions')"></span></button></div>
+          <details class="how small">
+            <summary x-text="t('how.summary')"></summary>
+            <ol><template x-for="k in ['start', 'tailor', 'review', 'you', 'checks']" :key="k"><li x-text="t('how.steps.' + k)"></li></template></ol>
+            <p><span x-text="t('how.change')"></span>
+              <a href="#profile/writing" @click.prevent="$store.app.show('profile', 'writing')" x-text="t('how.change_link')"></a></p>
+          </details>
+        </div>
+      </details>
+      <div class="sticky savebar">
+        <span class="lbl small" x-text="prop.final ? t('apply.changed', {n: changedCount()}) : t('apply.decided', counts())"></span>
+        <button class="btn ghost" x-show="prop.final" :disabled="!!busy" @click="submit(true)" x-text="t('apply.back_to_docs')"></button>
+        <button class="btn primary" :disabled="!!busy" @click="submit()" x-text="prop.final ? t('apply.save_rebuild') : t('apply.submit_review')"></button>
+      </div>
+    </div>
+  </template>
+
+  <!-- 2 Documents and finish -->
+  <template x-if="stage === 'ready'">
+    <div>
+      <section class="panel stack">
+        <h2 class="sub" x-text="t('apply.docs_title')"></h2>
+        <div class="actions doc-files">
+          <template x-for="f in files" :key="f">
+            <a class="btn" :href="pdf(f)" target="_blank"><svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-file-text"/></svg><span x-text="f"></span></a>
+          </template>
+          <button class="btn" @click="openFolder()" :title="t('apply.open_folder_hint')">
+            <svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-folder"/></svg><span x-text="t('apply.open_folder')"></span></button>
+        </div>
+        <p class="small muted" x-show="folder"><span x-text="t('apply.saved_in')"></span> <code x-text="folder"></code></p>
+        <p class="small" x-show="folder && docs.length" x-text="t('apply.also_there', {list: docs.join(', ')})"></p>
+        <p class="small msg info" x-show="folder && !docs.length">
+          <span x-text="t('apply.no_docs')"></span>
+          <a href="#profile/details" @click.prevent="$store.app.show('profile', 'details')" x-text="t('apply.add_docs')"></a></p>
+        <h3 class="sub" x-text="t('apply.checks')"></h3>
+        <ul class="reqs">
+          <template x-for="[doc, r] in Object.entries(checks || {})" :key="doc">
+            <li :class="r.fails.length ? 'no' : 'yes'">
+              <svg class="i sm" aria-hidden="true"><use :href="'/static/icons.svg#i-' + (r.fails.length ? 'x' : 'check')"/></svg>
+              <span><b x-text="doc === 'cv' ? t('apply.cv') : t('apply.letter')"></b>:
+                <span x-text="r.fails.length ? t('apply.checks_failed', {n: r.fails.length}) : t('apply.checks_ok')"></span></span>
+              <template x-for="f in r.fails" :key="f"><span class="ev bad" x-text="f"></span></template>
+              <template x-for="w in r.warns" :key="w"><span class="ev" x-text="w"></span></template>
+            </li>
+          </template>
+        </ul>
+        <template x-for="terms in [checks?.cv?.terms || []]"><div x-include="keywords.html"></div></template>
+        <h3 class="sub" x-text="t('apply.docs_ai')"></h3>
+        <label class="field"><span class="small muted" x-text="t('apply.docs_ai_hint')"></span>
+          <textarea rows="2" x-model="ask" :placeholder="t('apply.docs_ai_placeholder')"></textarea></label>
+        <div class="actions"><button class="btn secondary" :disabled="!!busy" @click="changeDocs()" x-text="t('apply.docs_ai_go')"></button></div>
+        <ul class="small" x-show="changes.length"><template x-for="c in changes" :key="c"><li x-text="c"></li></template></ul>
+        <ul class="doc-diffs" x-show="diffs.length" :aria-label="t('apply.what_changed')">
+          <template x-for="d in diffs" :key="d.id">
+            <li><span class="small muted" x-text="d.section"></span>
+              <p class="diff-text" x-show="said(wordDiff(d.old, d.new), 'now')"><template x-for="(w, k) in side(wordDiff(d.old, d.new), 'now')" :key="k"><span :class="[w.op, w.b && 'b']" x-text="w.t"></span></template></p>
+              <p class="diff-was" x-show="d.old"><span class="muted" x-text="t('apply.before') + ': '"></span><template x-for="(w, k) in side(wordDiff(d.old, d.new), 'was')" :key="k"><span :class="[w.op, w.b && 'b']" x-text="w.t"></span></template></p>
+              <span class="small muted" x-show="d.reason" x-text="d.reason"></span></li>
+          </template>
+        </ul>
+        <section x-show="usage.length">
+          <h3 class="sub" x-text="t('apply.ai_use')"></h3>
+          <table class="usage">
+            <thead><tr><th x-text="t('apply.u_step')"></th><th x-text="t('apply.u_in')"></th><th x-text="t('apply.u_cached')"></th><th x-text="t('apply.u_out')"></th><th x-text="t('apply.u_cost')"></th></tr></thead>
+            <tbody><template x-for="u in [...usage, usageTotal(usage)]">
+              <tr :class="u.total && 'total'" :title="u.usage_status"><td x-text="stepName(u.step) + (u.error ? ' ✗' : '') + (['partial','unknown'].includes(u.usage_status) ? ' ≳' : '')"></td><td x-text="kTok(u.input)"></td><td x-text="kTok(u.cached)"></td><td x-text="kTok(u.output)"></td><td x-text="usageCost(u)"></td></tr>
+            </template></tbody>
+          </table>
+          <p class="small muted" x-text="t('apply.u_note')"></p>
+        </section>
+        <div class="actions">
+          <select class="design-pick" x-model="design" :aria-label="t('designs.pick')">
+            <optgroup x-show="looks.length" :label="t('designs.looks')"><template x-for="n in looks" :key="n"><option :value="n" :selected="n === design" x-text="n"></option></template></optgroup>
+            <optgroup :label="t('designs.all')"><template x-for="d in designs" :key="d.id"><option :value="d.id" :selected="d.id === design" x-text="d.name"></option></template></optgroup>
+          </select>
+          <button class="btn" :disabled="!!busy" @click="rebuild()" x-text="t('apply.rebuild')"></button>
+          <button class="btn" :disabled="!!busy" @click="editText()" :title="t('apply.change_text_hint')">
+            <svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-pencil"/></svg><span x-text="t('apply.change_text')"></span></button>
+          <button class="btn ghost" @click="$store.app.show('profile', 'writing')" :title="t('apply.edit_instructions_d')" x-text="t('apply.edit_instructions')"></button>
+        </div>
+      </section>
+      <section class="panel stack">
+        <h2 class="sub" x-text="t('apply.finish_title')"></h2>
+        <div class="grid">
+          <label class="field"><span x-text="t('apply.method')"></span><select x-model="method">
+            <template x-for="m in ['company website', 'email', 'job board', 'other']" :key="m"><option :value="m" :selected="m === method" x-text="t('apply.methods.' + m.replace(' ', '_'))"></option></template></select></label>
+          <label class="field"><span x-text="t('apply.note')"></span><input x-model="note"></label>
+        </div>
+        <div class="actions">
+          <button class="btn primary" :disabled="!!busy" @click="finish('applied')">
+            <svg class="i sm" aria-hidden="true"><use href="/static/icons.svg#i-send"/></svg><span x-text="t('apply.i_applied')"></span></button>
+          <button class="btn" :disabled="!!busy" @click="finish('pending')" x-text="t('apply.save_pending')"></button>
+        </div>
+      </section>
+    </div>
+  </template>
+</div>
+</template>
+</div>
